@@ -9,3 +9,7 @@ except ImportError:
 
 def home():
     return os.path.expanduser("~")
+
+
+def double(x):
+    return "{}".format(x * 2)
