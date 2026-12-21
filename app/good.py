@@ -13,3 +13,7 @@ def home():
 
 def double(x):
     return "{}".format(x * 2)
+
+
+def late():
+    return f"oops"
