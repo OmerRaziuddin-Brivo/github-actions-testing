@@ -1,0 +1,37 @@
+name: Python 2.7 and Django 1.11
+
+# Videobank runs on Python 2.7 and Django 1.11. ci/check_py27_django111.py asks the real Python 2.7 and the real
+# Django 1.11 whether every .py file can run there. Known, accepted findings live in ci/py27_django111_baseline.list;
+# anything new fails this check.
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: py27-django111-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    name: Python 2.7 and Django 1.11
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check Python 2.7 and Django 1.11 compatibility
+        # Django is installed from a fixed pin, never from the pull request, so a pull request cannot change what it
+        # is judged against. Exit 1 = not compatible, 2 = the check could not run; both fail the job.
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PIP_NO_PYTHON_VERSION_WARNING=1 \
+            python:2.7.18-slim sh -c '
+              pip install --quiet "Django==1.11.29" || exit 2
+              python -B ci/check_py27_django111.py --baseline ci/py27_django111_baseline.list'
