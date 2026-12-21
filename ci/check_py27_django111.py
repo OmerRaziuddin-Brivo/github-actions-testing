@@ -8,6 +8,9 @@ that cannot be resolved (third-party packages, repo code, values held in variabl
     check_py27_django111.py [--root DIR] [--baseline FILE]           judge every .py file under DIR (default: .)
     check_py27_django111.py [--root DIR] FILE [FILE ...]              judge only these files
     check_py27_django111.py --write-baseline FILE                     write today's findings as a baseline
+    check_py27_django111.py --github --diff PR.diff --review-json OUT.json --head-sha SHA
+                                                                      pull request mode: also write ::error line
+                                                                      annotations and a "Request changes" review
 
 The baseline lists what is already known and accepted: "path/" (folder), "path.py" (whole file) or
 "path.py | rule | message" (one finding, any line, so edits above it do not break it). Only findings that are not in
@@ -35,6 +38,7 @@ import ast
 import collections
 import imp
 import importlib
+import json
 import os
 import re
 import sys
@@ -433,6 +437,57 @@ def python_files(root, names):
     return sorted(found)
 
 
+MARKER = '<!-- py27-django111-compat-check -->'                  # hidden tag: lets the poster find (and dismiss) its own review
+MAX_INLINE = 40                                                     # GitHub rejects reviews with too many inline comments
+
+
+def parse_diff(text):
+    """{path: set of line numbers added in the new file} from a unified diff (what GitHub shows in Files changed).
+
+    A line may carry an inline review comment only if it is inside the diff, so this tells us which findings can point at
+    their exact line. Lines starting with "@@ -a,b +c,d @@" begin a hunk; "+" lines are added (number goes up), " " lines
+    are unchanged context (number goes up), "-" lines are deleted (number does not move).
+    """
+    added, path, number = {}, None, 0
+    for line in text.splitlines():
+        if line.startswith('+++ '):
+            path = line[4:].strip()
+            path = path[2:] if path.startswith('b/') else path
+            added.setdefault(path, set())
+            number = 0
+        elif line.startswith('@@'):
+            match = re.match(r'@@ -\d+(?:,\d+)? \+(\d+)', line)
+            number = int(match.group(1)) if match else 0
+        elif path and number:
+            if line.startswith('+'):
+                added[path].add(number)
+                number += 1
+            elif line.startswith(' '):
+                number += 1
+    return added
+
+
+def escape_annotation(text):
+    """GitHub workflow commands use %, CR and LF as separators, so they must be escaped inside a message."""
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def build_review(findings, added, head_sha):
+    """The JSON GitHub's "create a review" API wants: REQUEST_CHANGES, one inline comment per finding that sits on an
+    added line, and the rest listed in the body (an inline comment on a line outside the diff makes GitHub reject it)."""
+    inline, other = [], []
+    for path, line, rule, text in findings:
+        if line in added.get(path, ()) and len(inline) < MAX_INLINE:
+            inline.append({'path': path, 'line': line, 'side': 'RIGHT', 'body': '**[%s]** %s' % (rule, text)})
+        else:
+            other.append('- `%s:%d` **[%s]** %s' % (path, line, rule, text))
+    body = [MARKER, '**Not compatible with Python 2.7 / Django 1.11.** Production still runs both, so this would break there.',
+            '%d problem(s) found. Fix them and push: this review is dismissed automatically once the check passes.' % len(findings)]
+    if other:
+        body += ['', 'Not on a line this pull request changed (or over the %d inline limit):' % MAX_INLINE] + other
+    return {'commit_id': head_sha, 'event': 'REQUEST_CHANGES', 'body': '\n'.join(body), 'comments': inline}
+
+
 def run(args):
     """The whole job. Steps: set up Env -> read baseline -> judge each file -> add Django pin -> subtract baseline."""
     root = os.path.abspath(args.root)
@@ -466,6 +521,15 @@ def run(args):
     new = sorted(f for key, group in groups.items() if len(group) > known[key] for f in group)
     for path, line, rule, text in new:
         print('%s:%d: [%s] %s' % (path, line, rule, text))
+        if args.github:                                            # red marker on that exact line in "Files changed"
+            print('::error file=%s,line=%d,title=%s::%s' % (path, line, rule, escape_annotation(text)))
+    if args.review_json:                                           # a file only when there is something to request
+        if os.path.exists(args.review_json):
+            os.remove(args.review_json)
+        if new:
+            added = parse_diff(open(args.diff).read()) if args.diff else {}
+            with open(args.review_json, 'w') as out:
+                json.dump(build_review(new, added, args.head_sha), out)
     # Baseline lines that no longer match anything: harmless, just a hint that the bug was fixed and the line can go.
     stale = sum(1 for key in known if key not in groups)
     sys.stderr.write('checked %d file(s): %d new finding(s), %d known (baseline)%s\n' % (
@@ -482,6 +546,10 @@ def main(argv=None):
     parser.add_argument('--baseline', help='file of known, accepted findings')
     parser.add_argument('--write-baseline', metavar='FILE', help='write all current findings to FILE and exit 0')
     parser.add_argument('--skip-requirements', action='store_true', help='do not check the Django pin')
+    parser.add_argument('--github', action='store_true', help='also print ::error annotations (pull request mode)')
+    parser.add_argument('--diff', help='unified diff of the pull request: tells which lines can take an inline comment')
+    parser.add_argument('--review-json', metavar='FILE', help='write the Request-changes review here (only if findings)')
+    parser.add_argument('--head-sha', help='commit the review applies to')
     parser.add_argument('--all', action='store_true', help='accepted for compatibility: checking all is the default')
     args = parser.parse_args(argv)
     try:
