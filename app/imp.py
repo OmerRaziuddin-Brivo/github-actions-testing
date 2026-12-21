@@ -1,9 +1,8 @@
-from pathlib import Path
-from django.urls import path
+try:
+    from pathlib2 import Path
+except ImportError:
+    Path = None
 
 
 def f():
-    try:
-        return Path("x"), path
-    except FileNotFoundError:
-        return super().foo()
+    return Path, super(object, object)
