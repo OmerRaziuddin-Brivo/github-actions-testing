@@ -2,7 +2,7 @@ name: Python 2.7 and Django 1.11
 
 # Videobank runs on Python 2.7 and Django 1.11. ci/check_py27_django111.py asks the real Python 2.7 and the real
 # Django 1.11 whether every .py file can run there. Known, accepted findings live in ci/py27_django111_baseline.list;
-# anything new fails this check.
+# anything new fails this check, is marked on its line in "Files changed", and requests changes on the pull request.
 
 on:
   pull_request:
@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 concurrency:
   group: py27-django111-${{ github.event.pull_request.number }}
@@ -22,16 +23,50 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out the code
+        # The pull request head, not the merge with master: review comments attach to the author's line numbers.
         uses: actions/checkout@v6
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - name: Check Python 2.7 and Django 1.11 compatibility
-        # Django is installed from a fixed pin, never from the pull request, so a pull request cannot change what it
-        # is judged against. Exit 1 = not compatible, 2 = the check could not run; both fail the job.
+      - name: List the lines this pull request changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo \
-            -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PIP_NO_PYTHON_VERSION_WARNING=1 \
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+            --jq '.[] | "+++ b/\(.filename)\n\(.patch // "")"' > "${RUNNER_TEMP}/pr.diff"
+
+      - name: Check Python 2.7 and Django 1.11 compatibility
+        id: check
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Django is installed from a fixed pin, never from the pull request, so a pull request cannot change what it
+        # is judged against. Exit 0 = compatible, 1 = not compatible, 2 = the check could not run.
+        run: |
+          set +e
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo:ro" -v "${RUNNER_TEMP}:/io" -w /repo \
+            -e PIP_DISABLE_PIP_VERSION_CHECK=1 -e PIP_NO_PYTHON_VERSION_WARNING=1 -e HEAD_SHA \
             python:2.7.18-slim sh -c '
               pip install --quiet "Django==1.11.29" || exit 2
-              python -B ci/check_py27_django111.py --baseline ci/py27_django111_baseline.list'
+              python -B ci/check_py27_django111.py --baseline ci/py27_django111_baseline.list --github \
+                --diff /io/pr.diff --review-json /io/review.json --head-sha "$HEAD_SHA"'
+          echo "status=$?" >> "${GITHUB_OUTPUT}"
+
+      - name: Request changes, or withdraw an earlier request
+        # Runs when the check ran (status 0 or 1). With no review.json the helper only dismisses our old review.
+        if: steps.check.outputs.status == '0' || steps.check.outputs.status == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash ci/post_compat_review.sh "${RUNNER_TEMP}/review.json"
+
+      - name: Fail the check when it is not compatible or could not run
+        if: steps.check.outputs.status != '0'
+        env:
+          STATUS: ${{ steps.check.outputs.status }}
+        run: |
+          echo "The Python 2.7 / Django 1.11 check failed (exit ${STATUS}): 1 = not compatible, 2 = the check could not run."
+          exit 1
