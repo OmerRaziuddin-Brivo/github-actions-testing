@@ -1,0 +1,37 @@
+name: Bypass test
+
+# Stand-in for Nexus's Concourse unit-test status. The check named "Bypass test" passes when
+# ci/bypass_test_flag.txt says "pass" and fails when it says "fail". It lives in its own ruleset with a bypass
+# list, while "Python 2.7 and Django 1.11" stays in the ruleset with no bypass (the stand-in for code review).
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bypass-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  bypass-test:
+    # The job name is the check name that the ruleset requires. Do not rename it.
+    name: Bypass test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+      - name: Pass or fail from the flag file
+        run: |
+          flag="$(tr -d '[:space:]' < ci/bypass_test_flag.txt)"
+          echo "ci/bypass_test_flag.txt says: ${flag}"
+          if [ "${flag}" = "pass" ]; then
+            echo "Bypass test passes."
+          else
+            echo "Bypass test fails on purpose (flag is not 'pass')."
+            exit 1
+          fi
